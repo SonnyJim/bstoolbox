@@ -7,9 +7,18 @@ int device_list[8];
 int verbose = 0;
 ToolboxFileEntry files[MAX_FILES];
 int files_count = 0;
+static int toolbox_caps = 0;	/* capability flags, 0 = firmware before v2026.02 */
+static int fixed_list = 0;	/* firmware before v2024.10, see bluescsi_inquiry(). Up to
+				   v2024.04 file lists are always 4096 bytes and list_devices
+				   answers without data; later lists are shorter, then the
+				   rest of the 4096 bytes just does not come */
+#define FIXED_LIST_SIZE 4096
+static int inquiry_type;	/* peripheral device type of the opened device */
 
 static int bluescsi_listfiles(int dev, int print);
 static int bluescsi_getfile(int dev, int idx, char *outdir);
+static int bluescsi_getdebug(int dev);
+static int bluescsi_setdebug(int dev, int value);
 
 static unsigned long long size_to_long(const unsigned char size[5])
 {
@@ -78,6 +87,17 @@ static int bluescsi_metadata_get_capabilities(int dev, unsigned char *api_ver, u
 		return 0;
 	}
 
+	/* Older firmware ignores the subcommand and answers with its device
+	 * list. Bytes 2-7 of the real answer are reserved and zero. */
+	if (buf[2] || buf[3] || buf[4] || buf[5] || buf[6] || buf[7] || (buf[1] & ~0x07))
+	{
+		if (verbose)
+			fprintf(stdout, "Metadata get_capabilities not understood, assuming legacy device\n");
+		*api_ver = 0;
+		*caps = 0;
+		return 0;
+	}
+
 	*api_ver = buf[0];
 	*caps = buf[1];
 
@@ -96,6 +116,7 @@ static int bluescsi_metadata_get_capabilities(int dev, unsigned char *api_ver, u
 static int bluescsi_metadata_set_working_dir(int dev, const char *path)
 {
 	unsigned char cmd[10];
+	unsigned char pathbuf[65];
 	size_t path_len;
 	int ret;
 
@@ -120,7 +141,12 @@ static int bluescsi_metadata_set_working_dir(int dev, const char *path)
 	cmd[8] = (unsigned char)path_len; /* Path length in bytes (DATA_OUT) */
 
 
-	ret = scsi_send_commandw(dev, cmd, sizeof(cmd), (unsigned char *)path, (int)path_len);
+	/* Copy the path into a writable buffer: some pass through drivers
+	 * (SINIX sadm) refuse a DATA_OUT buffer in read-only memory, such as
+	 * the string literal "/" from bluescsi_get_log(), with EPERM */
+	memset(pathbuf, 0, sizeof(pathbuf));
+	memcpy(pathbuf, path, path_len);
+	ret = scsi_send_commandw(dev, cmd, sizeof(cmd), pathbuf, (int)path_len);
 	if (ret != 0)
 	{
 		fprintf(stderr, "Error: set_working_dir failed - %s\n", strerror(errno));
@@ -138,7 +164,7 @@ static char *bluescsi_metadata_get_working_dir(int dev)
         size_t req_len;
         int ret;
 
-        req_len = 255; /* Cap at 255 bytes so cmd[8] fits and leaves room for '\0' */
+        req_len = 64; /* the firmware returns at most 64 bytes (MAX_FILE_PATH) */
 
         memset(cmd, 0, sizeof(cmd));
         cmd[0] = BLUESCSI_TOOLBOX_METADATA;
@@ -172,13 +198,27 @@ static char *bluescsi_metadata_get_working_dir(int dev)
         return wdir;
 }
 
+static int need_cap(int flag, const char *what)
+{
+	if (toolbox_caps & flag)
+		return 0;
+	fprintf(stderr, "Error: %s needs newer BlueSCSI firmware (v2026.02 or later)\n", what);
+	return -1;
+}
+
 static void bluescsi_print_wdir (int dev)
 {
+	if (need_cap(0x04, "the working directory") != 0)
+		return;
+
 	fprintf (stdout, "BlueSCSI working directory: %s\n", bluescsi_metadata_get_working_dir(dev));
 }
 
 static int bluescsi_set_wdir (int dev, char *outdir)
 {
+	if (need_cap(0x04, "the working directory") != 0)
+		return -1;
+
 	return bluescsi_metadata_set_working_dir (dev, outdir);
 }
 
@@ -224,8 +264,12 @@ static int bluescsi_get_log(int dev, const char *outdir)
 	int log_idx = -1;
 	int i;
 	int ret = 0;
+	int orig_debug;
 	FILE *fd;
 	int ch;
+
+	if (need_cap(0x04, "reading the log") != 0)
+		return -1;
 
 	/* 1. Get and store original working directory */
 	orig_wdir = bluescsi_metadata_get_working_dir(dev);
@@ -235,10 +279,22 @@ static int bluescsi_get_log(int dev, const char *outdir)
 		return -1;
 	}
 
+	/* With debug logging on, every command of the transfer below is
+	 * appended to log.txt while it is read. Switch it off meanwhile. */
+	orig_debug = bluescsi_getdebug(dev);
+	if (orig_debug > 0 && bluescsi_setdebug(dev, 0) != 0)
+	{
+		fprintf(stderr, "Error: get_log couldn't switch debug logging off\n");
+		free(orig_wdir);
+		return -1;
+	}
+
 	/* 2. Change working directory to root ("/") */
 	if (bluescsi_metadata_set_working_dir(dev, "/") != 0)
 	{
 		fprintf(stderr, "Error: get_log couldn't change working directory to root\n");
+		if (orig_debug > 0)
+			bluescsi_setdebug(dev, orig_debug);
 		free(orig_wdir);
 		return -1;
 	}
@@ -306,6 +362,11 @@ restore_wdir:
 		fprintf(stderr, "Warning: failed to restore working directory to %s\n", orig_wdir);
 		ret = -1;
 	}
+	if (orig_debug > 0 && bluescsi_setdebug(dev, orig_debug) != 0)
+	{
+		fprintf(stderr, "Warning: failed to switch debug logging back on\n");
+		ret = -1;
+	}
 
 	free(orig_wdir);
 	return ret;
@@ -322,6 +383,7 @@ static int bluescsi_sendfile(int dev, char *path)
 	long int bytes_read = 0;
 	long int actual_read = 0;
 	long int blk_offset = 0; /* Offset in 512-byte blocks */
+	long int max_chunk;
 	int num_blocks;
 	int ret;
 	FILE *fd;
@@ -346,6 +408,30 @@ static int bluescsi_sendfile(int dev, char *path)
 
 	memset(filename, 0, NAME_BUF_SIZE);
 	strncpy(filename, base_name, NAME_BUF_SIZE - 1);
+
+	/* Older firmware (no capability flags) writes to the root directory of
+	 * the SD card, next to the disk images, if /shared does not exist, and
+	 * does not truncate an existing file. Both cannot be undone, so insist
+	 * on a visible, not empty directory and on a new name. */
+	if (toolbox_caps == 0)
+	{
+		int i;
+
+		if (bluescsi_listfiles(dev, PRINT_OFF) != 0)
+			return 1;
+		if (files_count == 0)
+		{
+			fprintf(stderr, "Error: no files in /shared. With this firmware it must exist and hold at\n"
+			                "least one file before anything is sent. Create it on the SD card.\n");
+			return 1;
+		}
+		for (i = 0; i < files_count; i++)
+			if (strcasecmp(files[i].name, base_name) == 0)
+			{
+				fprintf(stderr, "Error: %s exists, this firmware cannot replace files properly\n", base_name);
+				return 1;
+			}
+	}
 
 	/* Open file */
 	fd = fopen(path, "rb");
@@ -378,9 +464,12 @@ static int bluescsi_sendfile(int dev, char *path)
 		return 1;
 	}
 
+	/* Without CAP_LARGE_SEND one 512-byte block per command */
+	max_chunk = (toolbox_caps & 0x02) ? SEND_BUF_SIZE : SEND_BLOCK_SIZE;
+
 	/* 2. Send Data Blocks via BLUESCSI_TOOLBOX_SEND_FILE_10 (0xD4) */
 	while (bytes_read < filesize) {
-		long int chunk = (filesize - bytes_read) < SEND_BUF_SIZE ? (filesize - bytes_read) : SEND_BUF_SIZE;
+		long int chunk = (filesize - bytes_read) < max_chunk ? (filesize - bytes_read) : max_chunk;
 		memset(send_buf, 0, SEND_BUF_SIZE);
 
 		actual_read = fread(send_buf, 1, chunk, fd);
@@ -399,7 +488,7 @@ static int bluescsi_sendfile(int dev, char *path)
 		cmd[4] = (unsigned char)((blk_offset >>  8) & 0xFF);
 		cmd[5] = (unsigned char)((blk_offset      ) & 0xFF);
 
-		if (actual_read % SEND_BLOCK_SIZE == 0) {
+		if ((toolbox_caps & 0x02) && actual_read % SEND_BLOCK_SIZE == 0) {
 			/* Block Mode: Transfer size = CDB[6] * 512 bytes */
 			num_blocks = actual_read / SEND_BLOCK_SIZE;
 			cmd[1] = 0;
@@ -556,7 +645,9 @@ static int bluescsi_listcds(int dev)
 		return -1;
 	}
 	fprintf (stdout, "Found %i CDs\n", num_cds);
-	buf_size = sizeof(ToolboxFileEntry) * num_cds;
+	if (num_cds == 0)
+		return 0;
+	buf_size = fixed_list ? FIXED_LIST_SIZE : sizeof(ToolboxFileEntry) * num_cds;
 	
 	buf = (char *)malloc(buf_size);
 	if (buf == NULL)
@@ -573,7 +664,7 @@ static int bluescsi_listcds(int dev)
 		return -1;
 	}
 	j = 0;
-	for (i = 0; i < buf_size; i++)
+	for (i = 0; i < (int)sizeof(ToolboxFileEntry) * num_cds; i++)
 	{
 		if (j == 0)
 			fprintf (stdout, "#%i ", (buf[i]));
@@ -611,7 +702,13 @@ static int bluescsi_listfiles(int dev, int print)
 	files_count = num_files;
 	if (verbose)
 		fprintf (stdout, "Found %i files\n", num_files);
-	buf_size = sizeof(ToolboxFileEntry) * num_files;
+	if (num_files == 0)
+	{
+		if (print)
+			fprintf (stdout, "No files\n");
+		return 0;
+	}
+	buf_size = fixed_list ? FIXED_LIST_SIZE : sizeof(ToolboxFileEntry) * num_files;
 	
 	buf = (char *)malloc(buf_size);
 	if (buf == NULL)
@@ -636,8 +733,13 @@ static int bluescsi_listfiles(int dev, int print)
 
 	if (verbose || print)
 	{	
-		for (i = 0; i < num_files; i++)
-			fprintf (stdout, "#%i %s %llu bytes\n", files[i].index, files[i].name, size_to_long(files[i].size));
+		for (i = 0; i < num_files; i++) {
+			/* type 0x00 = directory; its size is only the cluster size */
+			if (files[i].type == 0x00)
+				fprintf (stdout, "#%i %s/ (directory)\n", files[i].index, files[i].name);
+			else
+				fprintf (stdout, "#%i %s %llu bytes\n", files[i].index, files[i].name, size_to_long(files[i].size));
+		}
 	}
 	return 0;
 }
@@ -660,6 +762,7 @@ static int bluescsi_getfile(int dev, int idx, char *outdir)
 	size_t bytes_to_read;
 	size_t bytes_to_write;
 	int blocks_to_req;
+	int max_blocks;
 	int ret;
 
 	if (strlen(outdir) < 1)
@@ -674,6 +777,12 @@ static int bluescsi_getfile(int dev, int idx, char *outdir)
 	if (idx < 0 || idx >= files_count)
 	{
 		fprintf(stderr, "Error: invalid file index %d\n", idx);
+		return -1;
+	}
+
+	if (files[idx].type == 0x00)
+	{
+		fprintf(stderr, "Error: %s is a directory\n", files[idx].name);
 		return -1;
 	}
 
@@ -721,10 +830,14 @@ static int bluescsi_getfile(int dev, int idx, char *outdir)
 	/* Total 4096-byte blocks required */
 	total_blocks = (total_bytes + GET_BLOCK_SIZE - 1) / GET_BLOCK_SIZE;
 
+	/* Without CAP_LARGE_TRANSFERS the block count in the CDB is ignored and
+	 * one block comes back, whatever was asked for */
+	max_blocks = (toolbox_caps & 0x01) ? GET_BLOCKS_PER_XFER : 1;
+
 	while (blk_offset < total_blocks)
 	{
 		blocks_remaining = total_blocks - blk_offset;
-		blocks_to_req = (blocks_remaining < GET_BLOCKS_PER_XFER) ? (int)blocks_remaining : GET_BLOCKS_PER_XFER;
+		blocks_to_req = (blocks_remaining < max_blocks) ? (int)blocks_remaining : max_blocks;
 
 		/* ALWAYS request full block aligned size over SCSI DMA to prevent bus hangs */
 		bytes_to_read = (size_t)blocks_to_req * GET_BLOCK_SIZE;
@@ -745,6 +858,14 @@ static int bluescsi_getfile(int dev, int idx, char *outdir)
 		cmd[6] = (unsigned char)(blocks_to_req & 0xFF);
 
 		memset(buf, 0, GET_BUF_SIZE);
+		/* The host buffer always covers the whole request. The firmware
+		 * sends what the file holds NOW: for a file that grew since the
+		 * listing (log.txt with Debug=1 grows with every command) that is
+		 * more than the listed rest. A buffer cut to the listed rest then
+		 * overflows; on a Siemens Nixdorf RM200 (SYM53C810, synchronous)
+		 * the driver reset the bus in the middle of the data phase and the
+		 * BlueSCSI did not recover (BlueSCSI-v2 issue 467).
+		 * Only the listed bytes are written to the output file. */
 		ret = scsi_send_command(dev, (unsigned char *)cmd, sizeof(cmd), (unsigned char *)buf, (int)bytes_to_read);
 		if (ret != 0)
 		{
@@ -815,14 +936,14 @@ static int bluescsi_check_vendor_page(int dev)
 	cmd[1] = 0x08; /* DBD = 1 (Disable Block Descriptors) */
 	cmd[2] = 0x31; /* Page code 0x31 */
 	cmd[3] = 0x00; /* Subpage code */
-	cmd[4] = 64;   /* Allocation length */
+	cmd[4] = 4 + sizeof(BlueSCSIVendorPage); /* Allocation length: header and page */
 	cmd[5] = 0x00; /* Control */
 
 	memset(buf, 0, sizeof(buf));
 	
 	if (verbose)
 		fprintf(stdout, "Fetching BlueSCSI vendor page\n");
-	if (scsi_send_command(dev, cmd, sizeof(cmd), buf, sizeof(buf)) != 0)
+	if (scsi_send_command(dev, cmd, sizeof(cmd), buf, cmd[4]) != 0)
 	{
 		if (verbose)
 			fprintf(stderr, "Error: MODE SENSE (6) command failed - %s\n", strerror(errno));
@@ -897,32 +1018,33 @@ static int bluescsi_inquiry(int dev, int print)
 		fprintf (stdout, "product_rev: %s\n", inq.product_rev);
 	}
 	
-	/* Do not proceed if it's not a BlueSCSI device */
-	if (strstr (inq.vendor_id, BlueSCSI_vendor_id) == NULL)
-	{
-		fprintf (stderr, "Error: didn't find \"%s\" in vendor_id: %s\n", BlueSCSI_vendor_id, inq.vendor_id);
-		return 1;
-	}
-	else if (verbose || print)
-		fprintf (stdout, "debug mode: %i\n", bluescsi_getdebug(dev)); /* Don't try to get debug mode if it isn't a BlueSCSI */
-
-	/* Check the BlueSCSIVendorPage */
+	/* The vendor page identifies a BlueSCSI with the toolbox enabled. The
+	 * vendor id does not: it can be set in bluescsi.ini, so that the host
+	 * sees a disk it knows. No vendor command before this check. */
 	if (bluescsi_check_vendor_page(dev) != 0)
 	{
-		fprintf (stderr, "Error: didn't find BlueSCSI vendor page\n");
+		fprintf (stderr, "Error: didn't find BlueSCSI vendor page (no BlueSCSI, or EnableToolbox = 0)\n");
 		return 1;
 	}
+	if (strstr (inq.vendor_id, BlueSCSI_vendor_id) == NULL && verbose)
+		fprintf (stdout, "BlueSCSI with configured vendor_id: %s\n", inq.vendor_id);
+	if (verbose || print)
+		fprintf (stdout, "debug mode: %i\n", bluescsi_getdebug(dev));
 
 	additional_len = buf[4];
 	total_len = additional_len + 5;
 
-	if (total_len <= sizeof(buf)) {
+	fixed_list = total_len <= 36;	/* toolbox version byte not counted in the length */
+	if (fixed_list) {
+		if (verbose)
+			fprintf(stdout, "Firmware before v2024.10: no Toolbox API version\n");
+	} else if (total_len <= (int)sizeof(buf)) {
 		toolbox_api_version = buf[total_len - 1];
 		if (verbose)
 			fprintf(stdout, "Toolbox API version: %u\n", toolbox_api_version);
 
-		if (toolbox_api_version < BLUESCSI_TOOLBOX_API_VER) {
-			fprintf(stdout, "WARNING! Toolbox API version %u too old, expecting: %u\n", toolbox_api_version, BLUESCSI_TOOLBOX_API_VER);
+		if (verbose && toolbox_api_version < BLUESCSI_TOOLBOX_API_VER) {
+			fprintf(stdout, "Note: Toolbox API version %u older than %u\n", toolbox_api_version, BLUESCSI_TOOLBOX_API_VER);
 		}
 	} else {
 		fprintf(stdout, "Toolbox API version: not available (length mismatch)\n");
@@ -930,7 +1052,9 @@ static int bluescsi_inquiry(int dev, int print)
 	}
 
 	/* Use Metadata subcommand 0x00 to list devices */
-	if (bluescsi_metadata_list_devices(dev, dev_map) == 0) {
+	if (fixed_list)
+		memset(device_list, 0, sizeof(device_list));
+	else if (bluescsi_metadata_list_devices(dev, dev_map) == 0) {
 		if (verbose)
 			fprintf (stdout, "Device flags (Metadata 0xD9:00): ");
 		for (i = 0; i < 8; i++)
@@ -962,16 +1086,21 @@ static int bluescsi_inquiry(int dev, int print)
 	}
 
 	/* Fetch Capabilities via Metadata 0xD9:01 */
-	bluescsi_metadata_get_capabilities(dev, &api_ver, &caps);
+	caps = 0;
+	if (!fixed_list)
+		bluescsi_metadata_get_capabilities(dev, &api_ver, &caps);
+	toolbox_caps = caps;
+	inquiry_type = buf[0] & 0x1f;
 
 	return 0;
 }
 
-static void do_drive(char *path, int mode, int verbose, int cd_img, int file, char *outdir)
+static int do_drive(char *path, int mode, int verbose, int cd_img, int file, char *outdir)
 {
 	int dev;
 	int dev_scsi_id;
 	int readonly = 0;
+	int rc = 0;
 	
 	if (mode == MODE_CD || cd_img != NOT_ACTIVE)
 		readonly = 1;
@@ -989,7 +1118,9 @@ static void do_drive(char *path, int mode, int verbose, int cd_img, int file, ch
 		}
 	}
 
-	if (bluescsi_inquiry (dev, PRINT_OFF) != 0)
+	/* -i prints the result of this first inquiry. A second call would send
+	 * all commands twice and, with -v, print everything twice. */
+	if (bluescsi_inquiry (dev, mode == MODE_INQUIRY ? PRINT_ON : PRINT_OFF) != 0)
 	{
 		fprintf (stderr, "Didn't find a BlueSCSI device at %s\n", path);
 		scsi_close (dev);
@@ -999,6 +1130,14 @@ static void do_drive(char *path, int mode, int verbose, int cd_img, int file, ch
 	if ((dev_scsi_id = path_to_devnum(path)) < 0)
 	{
 		fprintf (stderr, "Failed to get dev_scsi_id from path_to_devnum\n");
+		scsi_close(dev);
+		exit(1);
+	}
+	if (fixed_list && dev_scsi_id <= 7 && inquiry_type == 0x05)
+		device_list[dev_scsi_id] = TYPE_CD;
+	if (dev_scsi_id > 7 && (mode == MODE_CD || cd_img != NOT_ACTIVE))
+	{
+		fprintf (stderr, "The device list covers SCSI ID 0 to 7 only\n");
 		scsi_close(dev);
 		exit(1);
 	}
@@ -1012,35 +1151,39 @@ static void do_drive(char *path, int mode, int verbose, int cd_img, int file, ch
 			exit(1);
 		}
 		else
-			bluescsi_listcds(dev);
+			rc = bluescsi_listcds(dev) < 0;
 	}
 	else if (mode == MODE_INQUIRY)
-		bluescsi_inquiry(dev, PRINT_ON);
+		rc = 0;		/* already printed above */
 	else if (mode == MODE_DEBUG)
-		bluescsi_setdebug(dev, file);
+		rc = bluescsi_setdebug(dev, file);
 	else if (mode == MODE_SHARED)
-		bluescsi_listfiles(dev, PRINT_ON);
+		rc = bluescsi_listfiles(dev, PRINT_ON);
 	else if (mode == MODE_PUT)
-		bluescsi_sendfile (dev, outdir);
+		rc = bluescsi_sendfile (dev, outdir);
 	else if (mode == MODE_GET_WDIR)
 		bluescsi_print_wdir(dev);
 	else if (mode == MODE_SET_WDIR)
-		bluescsi_set_wdir(dev, outdir);
+		rc = bluescsi_set_wdir(dev, outdir);
 	else if (mode == MODE_REMOVE_FILE)
-		bluescsi_remove_file(dev, file);
+		rc = bluescsi_remove_file(dev, file);
 	else if (mode == MODE_GET_LOG)
-		bluescsi_get_log(dev, outdir);
+		rc = bluescsi_get_log(dev, outdir);
 	else if (file != NOT_ACTIVE)
-		bluescsi_getfile (dev, file, outdir);
+		rc = bluescsi_getfile (dev, file, outdir);
 	else if (cd_img != NOT_ACTIVE)
 	{
 		if (device_list[dev_scsi_id] != TYPE_CD)
+		{
 			fprintf (stderr, "Device doesn't seem to be a CD drive? Detected type %i on SCSI ID %i\n", device_list[dev_scsi_id], dev_scsi_id);
+			rc = 1;
+		}
 		else
-			bluescsi_setnextcd(dev, cd_img);
+			rc = bluescsi_setnextcd(dev, cd_img);
 	}
 	
 	scsi_close(dev);
+	return rc != 0;
 }
 
 static void usage(void)
@@ -1074,6 +1217,7 @@ int main(int argc, char *argv[])
 	int c, cdimg = NOT_ACTIVE, mode = 0, file = NOT_ACTIVE;
 	char outdir[1024];
 	char *device_path;
+	int rc;
 
 	memset(outdir, 0, sizeof(outdir));
 
@@ -1141,10 +1285,10 @@ int main(int argc, char *argv[])
 	if (cdimg != -1)
 		mediad_stop ();
 
-	do_drive(device_path, mode, verbose, cdimg, file, outdir);
+	rc = do_drive(device_path, mode, verbose, cdimg, file, outdir);
 	
 	if (cdimg != -1)
 		mediad_start ();
 	
-	return 0;
+	return rc;
 }

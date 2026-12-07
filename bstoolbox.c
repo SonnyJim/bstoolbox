@@ -10,6 +10,8 @@ int files_count = 0;
 
 static int bluescsi_listfiles(int dev, int print);
 static int bluescsi_getfile(int dev, int idx, char *outdir);
+static int bluescsi_getdebug(int dev);
+static int bluescsi_setdebug(int dev, int value);
 
 static unsigned long long size_to_long(const unsigned char size[5])
 {
@@ -96,6 +98,7 @@ static int bluescsi_metadata_get_capabilities(int dev, unsigned char *api_ver, u
 static int bluescsi_metadata_set_working_dir(int dev, const char *path)
 {
 	unsigned char cmd[10];
+	unsigned char pathbuf[65];
 	size_t path_len;
 	int ret;
 
@@ -120,7 +123,12 @@ static int bluescsi_metadata_set_working_dir(int dev, const char *path)
 	cmd[8] = (unsigned char)path_len; /* Path length in bytes (DATA_OUT) */
 
 
-	ret = scsi_send_commandw(dev, cmd, sizeof(cmd), (unsigned char *)path, (int)path_len);
+	/* Copy the path into a writable buffer: some pass through drivers
+	 * (SINIX sadm) refuse a DATA_OUT buffer in read-only memory, such as
+	 * the string literal "/" from bluescsi_get_log(), with EPERM */
+	memset(pathbuf, 0, sizeof(pathbuf));
+	memcpy(pathbuf, path, path_len);
+	ret = scsi_send_commandw(dev, cmd, sizeof(cmd), pathbuf, (int)path_len);
 	if (ret != 0)
 	{
 		fprintf(stderr, "Error: set_working_dir failed - %s\n", strerror(errno));
@@ -138,7 +146,7 @@ static char *bluescsi_metadata_get_working_dir(int dev)
         size_t req_len;
         int ret;
 
-        req_len = 255; /* Cap at 255 bytes so cmd[8] fits and leaves room for '\0' */
+        req_len = 64; /* the firmware returns at most 64 bytes (MAX_FILE_PATH) */
 
         memset(cmd, 0, sizeof(cmd));
         cmd[0] = BLUESCSI_TOOLBOX_METADATA;
@@ -224,6 +232,7 @@ static int bluescsi_get_log(int dev, const char *outdir)
 	int log_idx = -1;
 	int i;
 	int ret = 0;
+	int orig_debug;
 	FILE *fd;
 	int ch;
 
@@ -235,10 +244,22 @@ static int bluescsi_get_log(int dev, const char *outdir)
 		return -1;
 	}
 
+	/* With debug logging on, every command of the transfer below is
+	 * appended to log.txt while it is read. Switch it off meanwhile. */
+	orig_debug = bluescsi_getdebug(dev);
+	if (orig_debug > 0 && bluescsi_setdebug(dev, 0) != 0)
+	{
+		fprintf(stderr, "Error: get_log couldn't switch debug logging off\n");
+		free(orig_wdir);
+		return -1;
+	}
+
 	/* 2. Change working directory to root ("/") */
 	if (bluescsi_metadata_set_working_dir(dev, "/") != 0)
 	{
 		fprintf(stderr, "Error: get_log couldn't change working directory to root\n");
+		if (orig_debug > 0)
+			bluescsi_setdebug(dev, orig_debug);
 		free(orig_wdir);
 		return -1;
 	}
@@ -304,6 +325,11 @@ restore_wdir:
 	if (bluescsi_metadata_set_working_dir(dev, orig_wdir) != 0)
 	{
 		fprintf(stderr, "Warning: failed to restore working directory to %s\n", orig_wdir);
+		ret = -1;
+	}
+	if (orig_debug > 0 && bluescsi_setdebug(dev, orig_debug) != 0)
+	{
+		fprintf(stderr, "Warning: failed to switch debug logging back on\n");
 		ret = -1;
 	}
 
@@ -556,6 +582,8 @@ static int bluescsi_listcds(int dev)
 		return -1;
 	}
 	fprintf (stdout, "Found %i CDs\n", num_cds);
+	if (num_cds == 0)
+		return 0;
 	buf_size = sizeof(ToolboxFileEntry) * num_cds;
 	
 	buf = (char *)malloc(buf_size);
@@ -611,6 +639,12 @@ static int bluescsi_listfiles(int dev, int print)
 	files_count = num_files;
 	if (verbose)
 		fprintf (stdout, "Found %i files\n", num_files);
+	if (num_files == 0)
+	{
+		if (print)
+			fprintf (stdout, "No files\n");
+		return 0;
+	}
 	buf_size = sizeof(ToolboxFileEntry) * num_files;
 	
 	buf = (char *)malloc(buf_size);
@@ -636,8 +670,13 @@ static int bluescsi_listfiles(int dev, int print)
 
 	if (verbose || print)
 	{	
-		for (i = 0; i < num_files; i++)
-			fprintf (stdout, "#%i %s %llu bytes\n", files[i].index, files[i].name, size_to_long(files[i].size));
+		for (i = 0; i < num_files; i++) {
+			/* type 0x00 = directory; its size is only the cluster size */
+			if (files[i].type == 0x00)
+				fprintf (stdout, "#%i %s/ (directory)\n", files[i].index, files[i].name);
+			else
+				fprintf (stdout, "#%i %s %llu bytes\n", files[i].index, files[i].name, size_to_long(files[i].size));
+		}
 	}
 	return 0;
 }
@@ -674,6 +713,12 @@ static int bluescsi_getfile(int dev, int idx, char *outdir)
 	if (idx < 0 || idx >= files_count)
 	{
 		fprintf(stderr, "Error: invalid file index %d\n", idx);
+		return -1;
+	}
+
+	if (files[idx].type == 0x00)
+	{
+		fprintf(stderr, "Error: %s is a directory\n", files[idx].name);
 		return -1;
 	}
 
@@ -745,6 +790,14 @@ static int bluescsi_getfile(int dev, int idx, char *outdir)
 		cmd[6] = (unsigned char)(blocks_to_req & 0xFF);
 
 		memset(buf, 0, GET_BUF_SIZE);
+		/* The host buffer always covers the whole request. The firmware
+		 * sends what the file holds NOW: for a file that grew since the
+		 * listing (log.txt with Debug=1 grows with every command) that is
+		 * more than the listed rest. A buffer cut to the listed rest then
+		 * overflows; on a Siemens Nixdorf RM200 (SYM53C810, synchronous)
+		 * the driver reset the bus in the middle of the data phase and the
+		 * BlueSCSI did not recover (BlueSCSI-v2 issue 467).
+		 * Only the listed bytes are written to the output file. */
 		ret = scsi_send_command(dev, (unsigned char *)cmd, sizeof(cmd), (unsigned char *)buf, (int)bytes_to_read);
 		if (ret != 0)
 		{
@@ -967,11 +1020,12 @@ static int bluescsi_inquiry(int dev, int print)
 	return 0;
 }
 
-static void do_drive(char *path, int mode, int verbose, int cd_img, int file, char *outdir)
+static int do_drive(char *path, int mode, int verbose, int cd_img, int file, char *outdir)
 {
 	int dev;
 	int dev_scsi_id;
 	int readonly = 0;
+	int rc = 0;
 	
 	if (mode == MODE_CD || cd_img != NOT_ACTIVE)
 		readonly = 1;
@@ -989,7 +1043,9 @@ static void do_drive(char *path, int mode, int verbose, int cd_img, int file, ch
 		}
 	}
 
-	if (bluescsi_inquiry (dev, PRINT_OFF) != 0)
+	/* -i prints the result of this first inquiry. A second call would send
+	 * all commands twice and, with -v, print everything twice. */
+	if (bluescsi_inquiry (dev, mode == MODE_INQUIRY ? PRINT_ON : PRINT_OFF) != 0)
 	{
 		fprintf (stderr, "Didn't find a BlueSCSI device at %s\n", path);
 		scsi_close (dev);
@@ -1012,35 +1068,39 @@ static void do_drive(char *path, int mode, int verbose, int cd_img, int file, ch
 			exit(1);
 		}
 		else
-			bluescsi_listcds(dev);
+			rc = bluescsi_listcds(dev) < 0;
 	}
 	else if (mode == MODE_INQUIRY)
-		bluescsi_inquiry(dev, PRINT_ON);
+		rc = 0;		/* already printed above */
 	else if (mode == MODE_DEBUG)
-		bluescsi_setdebug(dev, file);
+		rc = bluescsi_setdebug(dev, file);
 	else if (mode == MODE_SHARED)
-		bluescsi_listfiles(dev, PRINT_ON);
+		rc = bluescsi_listfiles(dev, PRINT_ON);
 	else if (mode == MODE_PUT)
-		bluescsi_sendfile (dev, outdir);
+		rc = bluescsi_sendfile (dev, outdir);
 	else if (mode == MODE_GET_WDIR)
 		bluescsi_print_wdir(dev);
 	else if (mode == MODE_SET_WDIR)
-		bluescsi_set_wdir(dev, outdir);
+		rc = bluescsi_set_wdir(dev, outdir);
 	else if (mode == MODE_REMOVE_FILE)
-		bluescsi_remove_file(dev, file);
+		rc = bluescsi_remove_file(dev, file);
 	else if (mode == MODE_GET_LOG)
-		bluescsi_get_log(dev, outdir);
+		rc = bluescsi_get_log(dev, outdir);
 	else if (file != NOT_ACTIVE)
-		bluescsi_getfile (dev, file, outdir);
+		rc = bluescsi_getfile (dev, file, outdir);
 	else if (cd_img != NOT_ACTIVE)
 	{
 		if (device_list[dev_scsi_id] != TYPE_CD)
+		{
 			fprintf (stderr, "Device doesn't seem to be a CD drive? Detected type %i on SCSI ID %i\n", device_list[dev_scsi_id], dev_scsi_id);
+			rc = 1;
+		}
 		else
-			bluescsi_setnextcd(dev, cd_img);
+			rc = bluescsi_setnextcd(dev, cd_img);
 	}
 	
 	scsi_close(dev);
+	return rc != 0;
 }
 
 static void usage(void)
@@ -1074,6 +1134,7 @@ int main(int argc, char *argv[])
 	int c, cdimg = NOT_ACTIVE, mode = 0, file = NOT_ACTIVE;
 	char outdir[1024];
 	char *device_path;
+	int rc;
 
 	memset(outdir, 0, sizeof(outdir));
 
@@ -1141,10 +1202,10 @@ int main(int argc, char *argv[])
 	if (cdimg != -1)
 		mediad_stop ();
 
-	do_drive(device_path, mode, verbose, cdimg, file, outdir);
+	rc = do_drive(device_path, mode, verbose, cdimg, file, outdir);
 	
 	if (cdimg != -1)
 		mediad_start ();
 	
-	return 0;
+	return rc;
 }
